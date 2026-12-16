@@ -1,3 +1,12 @@
+# Gizli bilgiler
 .env
+
+# Bağımlılıklar ve derleme çıktıları (her alt klasörde geçerli)
 node_modules/
 dist/
+*.tsbuildinfo
+
+# Yapay zekâ asistanı ayar dosyaları (uygulamanın parçası değil)
+.claude/
+CLAUDE.md
+AGENTS.md
