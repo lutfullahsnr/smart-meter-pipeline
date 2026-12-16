@@ -1,31 +1,62 @@
 import { Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
 import type { MeterReading } from './meter-reading.interface';
+import { MeterReadingEntity } from './meter-reading.entity';
 
-@Injectable() // "Bu sınıf DI ile başkalarına verilebilir" demek
+// Service HTTP'yi bilmez: DTO yerine kendi sade filtre tipini kullanır.
+export interface HistoryFilter {
+  limit: number;
+  from?: Date;
+  to?: Date;
+}
+
+@Injectable()
 export class MetersService {
-  // Sahte veri: Adım 3'te PostgreSQL ile değişecek
-  private readonly readings: MeterReading[] = [
-    { meterId: 'METER-001', voltage: 229.8, current: 5.1, powerKw: 1.17, timestamp: new Date('2026-12-16T10:00:00Z') },
-    { meterId: 'METER-001', voltage: 231.2, current: 5.4, powerKw: 1.25, timestamp: new Date('2026-12-16T10:00:05Z') },
-    { meterId: 'METER-002', voltage: 228.0, current: 3.0, powerKw: 0.68, timestamp: new Date('2026-12-16T10:00:00Z') },
-    { meterId: 'METER-001', voltage: 230.5, current: 5.2, powerKw: 1.2, timestamp: new Date('2026-12-16T10:00:10Z') },
-  ];
+  // DI: Nest, MeterReadingEntity için hazır bir Repository verir (meters.module.ts → forFeature)
+  constructor(
+    @InjectRepository(MeterReadingEntity)
+    private readonly readings: Repository<MeterReadingEntity>,
+  ) {}
 
-  getHistory(meterId: string, limit: number): MeterReading[] {
-    return this.readings
-      // 1) Sadece bu sayaca ait okumaları al
-      .filter((r) => r.meterId === meterId)
-      // 2) En yeniden en eskiye sırala (b - a = azalan sıra)
-      .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())
-      // 3) İlk `limit` tanesini al
-      .slice(0, limit);
+  async getLatest(meterId: string): Promise<MeterReading | null> {
+    // SQL karşılığı: SELECT * FROM meter_readings WHERE meter_id = $1 ORDER BY recorded_at DESC LIMIT 1
+    const row = await this.readings.findOne({
+      where: { meterId },
+      order: { recordedAt: 'DESC' },
+    });
+    return row ? toMeterReading(row) : null;
   }
 
-  getLatest(meterId: string): MeterReading | undefined {
-    const readings = this.getHistory(meterId, 1);
-    if (readings.length > 0) {
-      return readings[0];
+  async getHistory(meterId: string, filter: HistoryFilter): Promise<MeterReading[]> {
+    // QueryBuilder: SQL'e çok yakın, koşulları adım adım ekleyebiliyoruz.
+    // :meterId gibi parametreler SQL injection'a karşı güvenlidir (değer asla SQL metnine yapıştırılmaz).
+    const query = this.readings
+      .createQueryBuilder('r')
+      .where('r.meterId = :meterId', { meterId })
+      .orderBy('r.recordedAt', 'DESC')
+      .limit(filter.limit);
+
+    if (filter.from) {
+      query.andWhere('r.recordedAt >= :from', { from: filter.from });
     }
-    return undefined;
+    if (filter.to) {
+      query.andWhere('r.recordedAt <= :to', { to: filter.to });
+    }
+
+    const rows = await query.getMany();
+    return rows.map(toMeterReading);
   }
+}
+
+// Entity'yi (veritabanı satırı) API'nin dışarıya verdiği şekle çevirir.
+// id ve ingestedAt gibi iç detaylar dışarı sızmaz; tablo değişse bile API sözleşmesi bozulmaz.
+function toMeterReading(row: MeterReadingEntity): MeterReading {
+  return {
+    meterId: row.meterId,
+    voltage: row.voltage,
+    current: row.current,
+    powerKw: row.powerKw,
+    timestamp: row.recordedAt,
+  };
 }
