@@ -1,0 +1,19 @@
+{
+  "name": "smart-meter-simulator",
+  "version": "1.0.0",
+  "description": "Akıllı sayaç telemetrisi üretip Kafka'ya gönderen simülatör",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "kafkajs": "^2.2.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
+  }
+}

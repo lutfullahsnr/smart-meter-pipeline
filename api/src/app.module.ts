@@ -6,6 +6,7 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { MetersModule } from './meters/meters.module';
 import { CreateMeterReadings1765900000000 } from './migrations/1765900000000-create-meter-readings';
+import { TelemetryModule } from './telemetry/telemetry.module';
 
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
 
@@ -42,6 +43,7 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     }),
 
     MetersModule,
+    TelemetryModule,
   ],
   controllers: [AppController],
   providers: [AppService],

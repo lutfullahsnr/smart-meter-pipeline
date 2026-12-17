@@ -9,5 +9,7 @@ import { MetersService } from './meters.service';
   imports: [TypeOrmModule.forFeature([MeterReadingEntity])],
   controllers: [MetersController],
   providers: [MetersService],
+  // exports: başka modüllerin (TelemetryModule) MetersService'i inject edebilmesi için
+  exports: [MetersService],
 })
 export class MetersModule {}
