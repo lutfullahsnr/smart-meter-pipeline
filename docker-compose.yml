@@ -64,6 +64,57 @@ services:
       KAFKA_LOG_DIRS: /var/lib/kafka/data
     volumes:
       - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      # Broker istek kabul ediyorsa "healthy" (simülatör buna göre başlıyor)
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 15s
+
+  # ------------------------------------------------------------------------------------
+  # Uygulama servisleri. "profiles" sayesinde sadece istenince çalışırlar:
+  #   docker compose up -d                  → sadece altyapı (geliştirme: API'yi npm run start:dev ile çalıştır)
+  #   docker compose --profile app up -d    → TÜM sistem tek komutla (demo)
+  # ------------------------------------------------------------------------------------
+  api:
+    build: ./api
+    container_name: smp-api
+    profiles: ["app"]
+    ports:
+      - "3000:3000"
+    environment:
+      # Container içinden diğer servislere SERVİS ADIYLA ulaşılır (localhost değil!)
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      KAFKA_BROKERS: kafka:29092 # ⭐ Adım 1'deki INTERNAL listener sonunda kullanılıyor
+      KAFKA_TOPIC: meter.telemetry
+      KAFKA_GROUP_ID: telemetry-ingestor
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    depends_on:
+      postgres:
+        condition: service_healthy # migration'lar açılışta çalışacağı için DB hazır olmalı
+      redis:
+        condition: service_started # Redis şart değil (fail-open)
+      kafka:
+        condition: service_started # Kafka şart değil (consumer kendisi yeniden dener)
+    restart: unless-stopped
+
+  simulator:
+    build: ./simulator
+    container_name: smp-simulator
+    profiles: ["app"]
+    environment:
+      KAFKA_BROKERS: kafka:29092
+      KAFKA_TOPIC: meter.telemetry
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   pg_data:

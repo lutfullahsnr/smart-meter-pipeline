@@ -1,0 +1,7 @@
+node_modules
+dist
+coverage
+*.tsbuildinfo
+.claude
+CLAUDE.md
+AGENTS.md
