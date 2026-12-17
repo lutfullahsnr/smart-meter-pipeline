@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import type { MeterReading } from './meter-reading.interface';
 import { MeterReadingEntity } from './meter-reading.entity';
+import { LatestReadingCache } from './latest-reading.cache';
 
 // Service HTTP'yi bilmez: DTO yerine kendi sade filtre tipini kullanır.
 export interface HistoryFilter {
@@ -11,12 +12,19 @@ export interface HistoryFilter {
   to?: Date;
 }
 
+// getLatest'in sonucu: okumanın kendisi + nereden geldiği (controller bunu X-Cache başlığına yazar)
+export interface LatestResult {
+  reading: MeterReading;
+  source: 'cache' | 'database';
+}
+
 @Injectable()
 export class MetersService {
   // DI: Nest, MeterReadingEntity için hazır bir Repository verir (meters.module.ts → forFeature)
   constructor(
     @InjectRepository(MeterReadingEntity)
     private readonly readings: Repository<MeterReadingEntity>,
+    private readonly cache: LatestReadingCache,
   ) {}
 
   // Kafka consumer'ı tarafından çağrılır. Yeni satır eklendiyse true, tekrar mesajsa false döner.
@@ -40,16 +48,38 @@ export class MetersService {
       .execute();
 
     const insertedRows = result.raw as unknown[];
-    return insertedRows.length > 0;
+    const inserted = insertedRows.length > 0;
+
+    // Sıra önemli: ÖNCE veritabanı (asıl kaynak), SONRA cache.
+    // Tekrar mesajsa (inserted = false) cache'e dokunmaya gerek yok.
+    if (inserted) {
+      await this.cache.setIfNewer(reading);
+    }
+    return inserted;
   }
 
-  async getLatest(meterId: string): Promise<MeterReading | null> {
+  // ⭐ Cache-Aside (Lazy Loading) deseni
+  async getLatest(meterId: string): Promise<LatestResult | null> {
+    // 1) Önce cache'e bak
+    const cached = await this.cache.get(meterId);
+    if (cached) {
+      return { reading: cached, source: 'cache' }; // HIT: veritabanına hiç gitmedik
+    }
+
+    // 2) MISS: veritabanından oku
     // SQL karşılığı: SELECT * FROM meter_readings WHERE meter_id = $1 ORDER BY recorded_at DESC LIMIT 1
     const row = await this.readings.findOne({
       where: { meterId },
       order: { recordedAt: 'DESC' },
     });
-    return row ? toMeterReading(row) : null;
+    if (!row) {
+      return null;
+    }
+
+    // 3) Bulduğunu cache'e koy: bir sonraki istek HIT olsun
+    const reading = toMeterReading(row);
+    await this.cache.set(reading);
+    return { reading, source: 'database' };
   }
 
   async getHistory(meterId: string, filter: HistoryFilter): Promise<MeterReading[]> {
