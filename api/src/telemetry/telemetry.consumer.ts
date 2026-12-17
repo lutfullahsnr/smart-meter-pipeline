@@ -1,55 +1,81 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { Consumer, EachMessagePayload, Kafka, logLevel } from 'kafkajs';
+import { Consumer, EachMessagePayload, Kafka, KafkaMessage, logLevel, Partitioners, Producer } from 'kafkajs';
+import { AnomaliesService } from '../anomalies/anomalies.service';
 import { MetersService } from '../meters/meters.service';
 import { TelemetryMessageDto } from './telemetry-message.dto';
 
+const RETRY_DELAY_MS = 5000;
+
 @Injectable()
-export class TelemetryConsumer implements OnModuleInit, OnModuleDestroy {
+export class TelemetryConsumer implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger(TelemetryConsumer.name);
   private readonly consumer: Consumer;
+  private readonly dlqProducer: Producer; // bozuk mesajları DLQ topic'ine taşımak için
   private readonly topic: string;
+  private readonly dlqTopic: string;
+  private stopping = false;
 
   constructor(
     config: ConfigService,
-    private readonly metersService: MetersService, // DI: başka modülden (MetersModule) gelen servis
+    private readonly metersService: MetersService,
+    private readonly anomaliesService: AnomaliesService,
   ) {
     const kafka = new Kafka({
       clientId: 'telemetry-api',
       brokers: config.getOrThrow<string>('KAFKA_BROKERS').split(','),
-      logLevel: logLevel.WARN,
+      logLevel: logLevel.NOTHING, // bağlantı hatalarını kendimiz, daha okunur şekilde logluyoruz
+      retry: { retries: 3 },
     });
     // ⭐ groupId: Aynı groupId ile çalışan tüm instance'lar partition'ları aralarında PAYLAŞIR.
     this.consumer = kafka.consumer({ groupId: config.getOrThrow<string>('KAFKA_GROUP_ID') });
+    this.dlqProducer = kafka.producer({ createPartitioner: Partitioners.DefaultPartitioner });
     this.topic = config.getOrThrow<string>('KAFKA_TOPIC');
+    this.dlqTopic = `${this.topic}.dlq`; // meter.telemetry → meter.telemetry.dlq
   }
 
-  // Lifecycle hook: Nest, uygulama açılırken bunu otomatik çağırır
-  async onModuleInit(): Promise<void> {
-    await this.consumer.connect();
+  // Lifecycle hook: uygulama tamamen açıldıktan SONRA çağrılır.
+  // Kafka'ya bağlanmayı BEKLEMİYORUZ (void): Kafka çökmüş olsa bile REST API açılır ve
+  // /latest, /history istekleri PostgreSQL + Redis'ten cevaplanmaya devam eder (graceful degradation).
+  onApplicationBootstrap(): void {
+    void this.startWithRetry();
+  }
 
+  private async startWithRetry(): Promise<void> {
+    while (!this.stopping) {
+      try {
+        await this.start();
+        return;
+      } catch (err) {
+        this.logger.error(`Kafka'ya bağlanılamadı (${(err as Error).message}). ${RETRY_DELAY_MS / 1000} sn sonra tekrar denenecek.`);
+        await this.consumer.disconnect().catch(() => undefined);
+        await sleep(RETRY_DELAY_MS);
+      }
+    }
+  }
+
+  private async start(): Promise<void> {
+    await this.dlqProducer.connect();
+    await this.consumer.connect();
     // fromBeginning: Bu grubun daha önce kaydedilmiş bir offset'i YOKSA en baştan oku.
-    // Varsa, kaldığı yerden devam eder (offset Kafka'da grup adına saklanır).
     await this.consumer.subscribe({ topic: this.topic, fromBeginning: true });
 
-    // Gruba katılınca bu instance'a hangi partition'ların verildiğini logla (rebalance'ı görmek için)
     this.consumer.on(this.consumer.events.GROUP_JOIN, ({ payload }) => {
       const partitions = payload.memberAssignment[this.topic] ?? [];
       this.logger.log(`Gruba katıldı → bana atanan partition'lar: [${partitions.join(', ')}]`);
     });
 
-    await this.consumer.run({
-      // Her mesaj için çağrılır. Bu fonksiyon başarıyla biterse offset commit edilir
-      // ("bu mesajı işledim"). Hata fırlatırsa commit edilmez → mesaj tekrar gelir (at-least-once).
-      eachMessage: (payload) => this.handleMessage(payload),
-    });
+    // eachMessage başarıyla biterse offset commit edilir; hata fırlatırsa mesaj tekrar gelir (at-least-once)
+    await this.consumer.run({ eachMessage: (payload) => this.handleMessage(payload) });
+    this.logger.log(`Kafka consumer çalışıyor (topic: ${this.topic}, DLQ: ${this.dlqTopic})`);
   }
 
-  // Lifecycle hook: uygulama kapanırken bağlantıyı düzgünce kapat → grup hemen rebalance olur
   async onModuleDestroy(): Promise<void> {
+    this.stopping = true;
     await this.consumer.disconnect();
+    await this.dlqProducer.disconnect();
   }
 
   private async handleMessage({ partition, message }: EachMessagePayload): Promise<void> {
@@ -57,23 +83,50 @@ export class TelemetryConsumer implements OnModuleInit, OnModuleDestroy {
     const result = await parseMessage(message.value?.toString());
 
     if (!result.ok) {
-      // Bozuk mesaj: hata FIRLATMIYORUZ. Fırlatsaydık aynı bozuk mesaj sonsuza kadar tekrar gelirdi
-      // ("poison pill"). Logla ve geç. (Adım 6: bunları ayrı bir DLQ topic'ine taşıyacağız.)
-      this.logger.warn(`${where} geçersiz mesaj atlandı: ${result.reason}`);
+      // Bozuk mesaj ("poison pill"): tekrar denemek düzeltmez. DLQ'ya taşı, kaybolmasın, incelenebilsin.
+      // DLQ'ya gönderim başarısız olursa hata fırlar → offset commit edilmez → mesaj tekrar denenir.
+      await this.sendToDlq(message, partition, result.reason);
+      this.logger.warn(`${where} geçersiz mesaj DLQ'ya taşındı: ${result.reason}`);
       return;
     }
 
     const msg = result.value;
-    // Veritabanı hatası olursa burada hata fırlar → offset commit edilmez → mesaj tekrar işlenir. ✅
-    const inserted = await this.metersService.saveReading({
+    const reading = {
       meterId: msg.meterId,
       voltage: msg.voltage,
       current: msg.current,
       powerKw: msg.powerKw,
       timestamp: new Date(msg.timestamp),
-    });
+    };
 
-    this.logger.log(`${where} ${msg.meterId} ${inserted ? 'kaydedildi' : 'TEKRAR mesaj, yok sayıldı'}`);
+    const inserted = await this.metersService.saveReading(reading);
+
+    // ⚠️ inserted false olsa bile (tekrar mesaj) anomali kontrolünü ATLAMIYORUZ:
+    // önceki denemede okuma kaydedilip anomali kaydedilemeden çökülmüş olabilir.
+    // Anomali tablosu da kendi UNIQUE kısıtıyla idempotent, iki kez yazılmaz.
+    await this.anomaliesService.checkAndRecord(reading);
+
+    this.logger.verbose(`${where} ${msg.meterId} ${inserted ? 'kaydedildi' : 'TEKRAR mesaj, yok sayıldı'}`);
+  }
+
+  private async sendToDlq(message: KafkaMessage, partition: number, reason: string): Promise<void> {
+    await this.dlqProducer.send({
+      topic: this.dlqTopic,
+      messages: [
+        {
+          key: message.key,
+          value: message.value, // orijinal içerik DEĞİŞTİRİLMEDEN
+          // Header'lar: mesajın neden ve nereden geldiğini anlatan üst bilgi
+          headers: {
+            'x-error-reason': reason,
+            'x-original-topic': this.topic,
+            'x-original-partition': String(partition),
+            'x-original-offset': message.offset,
+            'x-failed-at': new Date().toISOString(),
+          },
+        },
+      ],
+    });
   }
 }
 
@@ -90,13 +143,18 @@ async function parseMessage(raw: string | undefined): Promise<ParseResult> {
     return { ok: false, reason: `JSON değil: ${raw.slice(0, 80)}` };
   }
 
-  // ValidationPipe'ın HTTP'de otomatik yaptığını burada elle yapıyoruz
   const dto = plainToInstance(TelemetryMessageDto, json);
   const errors = await validate(dto, { whitelist: true });
   if (errors.length > 0) {
-    // Her alan için sadece ilk kuralı yaz: "meterId: meterId must be a string; ..."
-    const reasons = errors.map((e) => Object.values(e.constraints ?? {})[0] ?? e.property);
+    // Alan hiç yoksa "eksik" yaz; varsa ama hatalıysa ilk kural mesajını yaz
+    const reasons = errors.map((e) =>
+      e.value === undefined ? `${e.property} eksik` : (Object.values(e.constraints ?? {})[0] ?? e.property),
+    );
     return { ok: false, reason: reasons.join('; ') };
   }
   return { ok: true, value: dto };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

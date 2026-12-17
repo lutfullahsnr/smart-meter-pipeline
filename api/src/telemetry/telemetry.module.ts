@@ -1,11 +1,12 @@
 import { Module } from '@nestjs/common';
+import { AnomaliesModule } from '../anomalies/anomalies.module';
 import { MetersModule } from '../meters/meters.module';
 import { TelemetryConsumer } from './telemetry.consumer';
 
 @Module({
-  // MetersModule'ü import ediyoruz çünkü consumer, MetersService.saveReading'i kullanıyor.
-  // Bunun çalışması için MetersModule'ün MetersService'i "exports" etmesi gerekir.
-  imports: [MetersModule],
+  // Consumer iki servise ihtiyaç duyuyor: MetersService (kaydet) ve AnomaliesService (kontrol et).
+  // İkisi de kendi modüllerinde "exports" edildiği için burada import etmek yeterli.
+  imports: [MetersModule, AnomaliesModule],
   providers: [TelemetryConsumer],
 })
 export class TelemetryModule {}

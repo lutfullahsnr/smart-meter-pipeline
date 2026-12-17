@@ -6,6 +6,8 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { MetersModule } from './meters/meters.module';
 import { CreateMeterReadings1765900000000 } from './migrations/1765900000000-create-meter-readings';
+import { CreateMeterAnomalies1765990000000 } from './migrations/1765990000000-create-meter-anomalies';
+import { AnomaliesModule } from './anomalies/anomalies.module';
 import { TelemetryModule } from './telemetry/telemetry.module';
 
 export const { ObserveModule, ObserveInstrument } = createObserveModule();
@@ -37,12 +39,13 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
         database: config.getOrThrow<string>('POSTGRES_DB'),
         autoLoadEntities: true, // forFeature ile kaydedilen entity'leri otomatik bul
         synchronize: false, // ASLA true değil: tabloyu entity'ye göre "düzeltirken" veri silebilir
-        migrations: [CreateMeterReadings1765900000000],
+        migrations: [CreateMeterReadings1765900000000, CreateMeterAnomalies1765990000000],
         migrationsRun: true, // uygulama açılırken çalışmamış migration'ları çalıştır
       }),
     }),
 
     MetersModule,
+    AnomaliesModule,
     TelemetryModule,
   ],
   controllers: [AppController],

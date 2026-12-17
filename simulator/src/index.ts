@@ -36,7 +36,8 @@ async function tick(): Promise<void> {
     })),
   });
 
-  const anomalies = readings.filter((r) => r.voltage > 250 || r.voltage < 210 || r.current > 30);
+  // API'deki eşiklerle aynı (api/src/anomalies/anomaly-rules.ts): 253 V / 207 V / 7.4 kW
+  const anomalies = readings.filter((r) => r.voltage > 253 || r.voltage < 207 || r.powerKw > 7.4);
   console.log(
     `[${now.toISOString()}] ${readings.length} okuma gönderildi` +
       (anomalies.length ? `  ⚠️  anomali: ${anomalies.map((a) => a.meterId).join(', ')}` : ''),

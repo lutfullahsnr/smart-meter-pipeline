@@ -23,7 +23,10 @@ export const REDIS_CLIENT = Symbol('REDIS_CLIENT');
           maxRetriesPerRequest: 1,
         });
         client.on('ready', () => logger.log('Redis bağlantısı hazır'));
-        client.on('error', (err: Error) => logger.warn(`Redis hatası: ${err.message}`));
+        // Bağlantı hatalarında message boş gelebiliyor; o zaman hata kodunu yaz (örn. ECONNREFUSED)
+        client.on('error', (err: NodeJS.ErrnoException) =>
+          logger.warn(`Redis hatası: ${err.message || err.code || 'bağlantı kurulamadı'}`),
+        );
         return client;
       },
     },
